@@ -1,0 +1,374 @@
+/* Redbull Watcher – UI. Alle Daten: append-only Buchungslog in IndexedDB (Fallback localStorage). */
+(function () {
+  'use strict';
+  var R = window.RBW, $ = function (s) { return document.querySelector(s); };
+  var log = [], settings = { minLimitCents: null, lastBackup: null }, st = R.createState();
+  var ui = { qty: 1, filter: 'all', histMax: 100 }, toastTimer = null;
+
+  // ---------- Speicher ----------
+  var store = (function () {
+    var db = null;
+    function open() {
+      return new Promise(function (res) {
+        if (!window.indexedDB) return res(null);
+        var rq = indexedDB.open('redbull-watcher', 1);
+        rq.onupgradeneeded = function () { var d = rq.result; d.createObjectStore('log', { keyPath: 'id' }); d.createObjectStore('meta', { keyPath: 'k' }); };
+        rq.onsuccess = function () { res(rq.result); };
+        rq.onerror = function () { res(null); };
+      });
+    }
+    function all(name) { return new Promise(function (res, rej) { var r = db.transaction(name).objectStore(name).getAll(); r.onsuccess = function () { res(r.result); }; r.onerror = rej; }); }
+    function tx(name, fn) { return new Promise(function (res, rej) { var t = db.transaction(name, 'readwrite'); fn(t.objectStore(name)); t.oncomplete = res; t.onerror = function () { rej(t.error); }; t.onabort = function () { rej(t.error); }; }); }
+    return {
+      init: function () { return open().then(function (d) { db = d; }); },
+      load: function () {
+        if (db) return Promise.all([all('log'), all('meta')]).then(function (r) {
+          var s = {}; r[1].forEach(function (m) { s[m.k] = m.v; });
+          return { log: r[0].sort(function (a, b) { return a.id - b.id; }), settings: s };
+        });
+        try { return Promise.resolve({ log: JSON.parse(localStorage.getItem('rbw_log') || '[]'), settings: JSON.parse(localStorage.getItem('rbw_settings') || '{}') }); }
+        catch (e) { return Promise.resolve({ log: [], settings: {} }); }
+      },
+      addEntry: function (e) {
+        if (db) return tx('log', function (s) { s.put(e); });
+        localStorage.setItem('rbw_log', JSON.stringify(log.concat([e]))); return Promise.resolve();
+      },
+      saveSettings: function () {
+        if (db) return tx('meta', function (s) { Object.keys(settings).forEach(function (k) { s.put({ k: k, v: settings[k] }); }); });
+        localStorage.setItem('rbw_settings', JSON.stringify(settings)); return Promise.resolve();
+      },
+      replaceAll: function (newLog) {
+        if (db) return tx('log', function (s) { s.clear(); newLog.forEach(function (e) { s.put(e); }); });
+        localStorage.setItem('rbw_log', JSON.stringify(newLog)); return Promise.resolve();
+      }
+    };
+  })();
+
+  // ---------- Helfer ----------
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
+  function pl(n, one, many) { return n + ' ' + (n === 1 ? one : many); }
+  function cans(n) { return pl(n, 'Dose', 'Dosen'); }
+  function cls(c) { return c < 0 ? 'neg' : c > 0 ? 'pos' : ''; }
+  function when(ts) { return new Date(ts).toLocaleString('de-AT', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }); }
+  function dateStr(d) { if (typeof d === 'string') { var p = d.split('-'); return p[2] + '.' + p[1] + '.' + p[0]; } return new Date(d).toLocaleDateString('de-AT'); }
+  function today() { var d = new Date(); return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2); }
+  function nextId() { return log.length ? log[log.length - 1].id + 1 : 1; }
+  function pname(id) { var p = R.personById(st, id); return p ? p.name : '?'; }
+
+  function toast(msg, opt) {
+    opt = opt || {}; var t = $('#toast'); clearTimeout(toastTimer);
+    t.className = opt.err ? 'err' : '';
+    t.innerHTML = '<span>' + esc(msg) + '</span>' + (opt.undo ? '<button data-act="undo" data-id="' + opt.undo + '">Rückgängig</button>' : '');
+    t.hidden = false; toastTimer = setTimeout(function () { t.hidden = true; }, opt.err ? 4500 : 8000);
+  }
+
+  // ---------- Buchen ----------
+  function book(entry) {
+    entry.id = nextId(); entry.ts = Date.now();
+    var ns;
+    try { ns = R.tryBook(log, entry, { minLimitCents: settings.minLimitCents }); } catch (e) { toast(e.message, { err: true }); return Promise.resolve(null); }
+    return store.addEntry(entry).then(function () { log.push(entry); st = ns; return entry; },
+      function () { toast('Speichern fehlgeschlagen!', { err: true }); return null; });
+  }
+  function balMsg(pid) { return 'Guthaben ' + R.fmt(st.balances[pid] || 0); }
+
+  // ---------- Beschreibung von Buchungen ----------
+  function allocText(alloc) { return alloc.map(function (a) { return a.n + '× ' + R.fmt(a.cents); }).join(' + '); }
+  function describe(e) {
+    var inf = st.info[e.id], t = e.type, o = { t: '', s: '', a: '', c: '' };
+    var who = e.personId ? pname(e.personId) : '';
+    if (t === 'purchase') { o.t = 'Einkauf · ' + cans(e.n); o.s = 'Beleg ' + R.fmt(e.totalCents) + (e.includesPfand === false ? ' (ohne Pfand)' : ' inkl. Pfand') + ' · netto ' + R.fmt(R.netTotal(e.n, e.totalCents, e.includesPfand !== false)) + ' · Datum ' + dateStr(e.date || e.ts); o.a = R.fmt(-e.totalCents); }
+    else if (t === 'sale') { o.t = who + ' · ' + cans(e.n); o.s = allocText(inf.alloc) + ' + ' + R.fmt(e.n * R.PFAND) + ' Pfand'; o.a = R.fmt(inf.amountCents); o.c = 'neg'; }
+    else if (t === 'pfand') { o.t = who + ' · Pfand zurück · ' + e.n; o.a = '+' + R.fmt(inf.amountCents); o.c = 'pos'; }
+    else if (t === 'fremdpfand') { o.t = who + ' · Fremdpfand · ' + e.n; o.s = 'Fremde Dosen/Flaschen'; o.a = '+' + R.fmt(inf.amountCents); o.c = 'pos'; }
+    else if (t === 'topup') { o.t = who + ' · Aufgeladen (' + (e.method || '?') + ')'; o.a = '+' + R.fmt(e.amountCents); o.c = 'pos'; }
+    else if (t === 'schwund') { o.t = 'Schwund · ' + cans(e.n); o.s = (e.note ? e.note + ' · ' : '') + 'Verlust ' + R.fmt(-inf.amountCents) + ' (' + allocText(inf.alloc) + ')'; o.a = R.fmt(inf.amountCents); o.c = 'neg'; }
+    else if (t === 'storno') { var tg = log.filter(function (x) { return x.id === e.targetId; })[0]; o.t = 'Storno von #' + e.targetId; o.s = tg ? describe(tg).t : ''; o.a = tg && tg.personId ? (inf.amountCents > 0 ? '+' : '') + R.fmt(inf.amountCents) : ''; o.c = cls(inf.amountCents); }
+    return o;
+  }
+  function entryHtml(e, canStorno) {
+    var inf = st.info[e.id], d = describe(e), isVoid = inf.voided;
+    return '<div class="item' + (isVoid ? ' void' : '') + '"><div class="l"><div class="t">' + esc(d.t) + (isVoid ? '<span class="badge">storniert</span>' : '') + '</div>' +
+      '<div class="s">' + when(e.ts) + ' · #' + e.id + (d.s ? ' · ' + esc(d.s) : '') + '</div>' +
+      (canStorno && !isVoid && e.type !== 'storno' ? '<button class="sbtn" data-act="storno" data-id="' + e.id + '">Stornieren</button>' : '') +
+      '</div><div class="a ' + d.c + '">' + esc(d.a) + '</div></div>';
+  }
+  function visibleEntries(pid) {
+    return log.filter(function (e) {
+      if (e.type === 'person' || e.type === 'person_rename') return false;
+      if (!pid) return true;
+      if (e.type === 'storno') { var tg = log.filter(function (x) { return x.id === e.targetId; })[0]; return tg && tg.personId === pid; }
+      return e.personId === pid;
+    }).reverse();
+  }
+
+  // ---------- Views ----------
+  function setTop(title, back) {
+    $('#top').innerHTML = (back ? '<button class="back" data-act="back" aria-label="Zurück">‹</button>' : '') + '<h1>' + title + '</h1>';
+  }
+  function route() { var h = location.hash.replace(/^#\/?/, '').split('/'); return { name: h[0] || 'home', arg: h[1] }; }
+  function go(h) { location.hash = h; }
+
+  function stockChip() {
+    var s = R.stock(st), np = R.nextPriceCents(st);
+    if (!s) return '<div class="chip warn"><b>Lager leer</b><span>Neue besorgen!</span></div>';
+    return '<div class="chip"><span>Lager: <b>' + cans(s) + '</b></span><span class="mut">nächste Dose ' + R.fmt(np) + '</span></div>';
+  }
+  function viewHome() {
+    setTop('Red<span>bull</span> Watcher');
+    var h = stockChip() + '<div class="grid">';
+    st.persons.forEach(function (p) {
+      var b = st.balances[p.id] || 0, n = R.purchasable(st, b);
+      h += '<button class="pbtn" data-act="person" data-id="' + p.id + '"><span class="nm">' + esc(p.name) + '</span><span><span class="bl ' + cls(b) + '">' + R.fmt(b) + '</span><br><span class="sub">kann noch ' + cans(n) + '</span></span></button>';
+    });
+    h += '<button class="pbtn add" data-act="newperson">＋ Person</button></div>';
+    return h;
+  }
+  function buyInfo(pid, qty) {
+    var s = R.stock(st), b = st.balances[pid] || 0;
+    if (!s) return { label: 'Lager leer', dis: true, warn: 'Warten, bis wieder Dosen im Lager sind.' };
+    if (qty > s) return { label: 'Nur ' + cans(s) + ' im Lager', dis: true, warn: '' };
+    var q = R.quote(st, qty), warn = '';
+    if (b - q.totalCents < 0) warn = 'Guthaben reicht nicht – danach ' + R.fmt(b - q.totalCents);
+    if (settings.minLimitCents != null && b - q.totalCents < -settings.minLimitCents) return { label: 'Minus-Limit erreicht', dis: true, warn: 'Limit −' + R.fmt(settings.minLimitCents).replace('−', '') };
+    return { label: cans(qty) + ' holen · ' + R.fmt(q.totalCents), dis: false, warn: warn };
+  }
+  function viewPerson(pid) {
+    var p = R.personById(st, pid); if (!p) { go('home'); return ''; }
+    setTop(esc(p.name), true);
+    var b = st.balances[pid] || 0, n = R.purchasable(st, b), s = R.stock(st), S = R.personStats(st, pid);
+    ui.qty = Math.max(1, Math.min(ui.qty || 1, Math.max(s, 1)));
+    var bi = buyInfo(pid, ui.qty);
+    var h = '<div class="hero"><div class="sm">Guthaben</div><div class="big ' + cls(b) + '" id="bal">' + R.fmt(b) + '</div><div class="sm">kann noch <b>' + cans(n) + '</b> kaufen' + (s ? ' (Lager: ' + s + ')' : ' · Lager leer') + '</div></div>';
+    h += '<div class="stepper"><button data-act="step" data-d="-1" aria-label="weniger">−</button><input id="qty" type="number" inputmode="numeric" min="1" value="' + ui.qty + '"><button data-act="step" data-d="1" aria-label="mehr">+</button></div>';
+    h += '<button class="big-btn" id="buy" data-act="buy" data-id="' + pid + '"' + (bi.dis ? ' disabled' : '') + '>' + esc(bi.label) + '</button><div class="warn-t" id="buywarn">' + esc(bi.warn) + '</div>';
+    h += '<div class="row"><button class="big-btn sec" data-act="sheet" data-k="pfand" data-id="' + pid + '">♻ Pfand zurück</button><button class="big-btn yel" data-act="sheet" data-k="topup" data-id="' + pid + '">＋ Aufladen</button></div>';
+    h += '<button class="big-btn sec" style="min-height:56px;font-size:16px" data-act="sheet" data-k="fremdpfand" data-id="' + pid + '">Fremdpfand (andere Flaschen)</button>';
+    h += '<div class="card"><h3>Statistik</h3>' + kv('Dosen gesamt', S.cans) + kv('Letzte 7 Tage', S.cans7) + kv('Letzte 30 Tage', S.cans30) + kv('Bezahlt (inkl. Pfand)', R.fmt(S.spentCents)) +
+      kv('Pfand offen (Dosen)', S.pfandOpen) + kv('Pfand zurückgebracht', S.pfandBack) + kv('Fremdpfand', S.fremd) + kv('Aufgeladen gesamt', R.fmt(S.topupCents)) + '</div>';
+    var es = visibleEntries(pid).slice(0, 8);
+    h += '<div class="card" style="background:none;padding:0"><h3 style="padding:0 4px">Letzte Buchungen</h3>' + (es.length ? es.map(function (e) { return entryHtml(e, true); }).join('') : '<div class="empty">Noch nichts gebucht</div>') + '</div>';
+    h += '<button class="sbtn" data-act="sheet" data-k="rename" data-id="' + pid + '">Name ändern</button>';
+    return h;
+  }
+  function kv(k, v) { return '<div class="kv"><span>' + k + '</span><b>' + v + '</b></div>'; }
+  function viewHistory() {
+    setTop('Verlauf');
+    var pid = ui.filter === 'all' ? null : parseInt(ui.filter, 10);
+    var h = '<select data-change="filter"><option value="all">Alle Personen</option>' + st.persons.map(function (p) { return '<option value="' + p.id + '"' + (p.id === pid ? ' selected' : '') + '>' + esc(p.name) + '</option>'; }).join('') + '</select>';
+    var es = visibleEntries(pid);
+    h += es.slice(0, ui.histMax).map(function (e) { return entryHtml(e, true); }).join('') || '<div class="empty">Keine Buchungen</div>';
+    if (es.length > ui.histMax) h += '<button class="big-btn sec" data-act="more">Mehr anzeigen (' + (es.length - ui.histMax) + ')</button>';
+    return h;
+  }
+  function viewStock() {
+    setTop('Lager');
+    var s = R.stock(st), k = R.kasse(st);
+    var h = '<div class="hero"><div class="sm">Im Lager</div><div class="big">' + cans(s) + '</div><div class="sm">Wert (Einkaufspreis) ' + R.fmt(k.stockValueCents) + '</div></div>';
+    h += '<div class="row"><button class="big-btn" data-act="sheet" data-k="purchase">＋ Einkauf</button><button class="big-btn sec" data-act="sheet" data-k="schwund">Schwund</button></div>';
+    h += '<div class="card" style="background:none;padding:0"><h3 style="padding:0 4px">Einkäufe (FIFO: oben wird zuerst verkauft)</h3>';
+    var bs = st.batches.slice().reverse(), act = st.batches.filter(function (b) { return b.rem > 0; });
+    h += (act.length ? act : []).map(batchHtml).join('') || '<div class="empty">Kein Bestand</div>';
+    var done = bs.filter(function (b) { return b.rem === 0; }).slice(0, 5);
+    if (done.length) h += '<h3 style="padding:0 4px;margin-top:16px">Aufgebraucht</h3>' + done.map(batchHtml).join('');
+    return h + '</div>';
+  }
+  function batchHtml(b) {
+    var prices = b.tiers.map(function (t) { return R.fmt(t.cents); }).filter(function (x, i, a) { return a.indexOf(x) === i; }).join(' / ');
+    return '<div class="item"><div class="l"><div class="t">' + dateStr(b.date) + ' · ' + b.rem + ' von ' + b.n + ' Dosen</div><div class="s">netto ' + prices + ' pro Dose · Beleg ' + R.fmt(b.totalCents) + ' · #' + b.id + '</div></div></div>';
+  }
+  function viewKasse() {
+    setTop('Kasse');
+    var k = R.kasse(st);
+    var h = '<div class="card"><h3>Übersicht</h3>' + kv('Ausgaben Einkäufe (Beleg)', R.fmt(k.purchaseCents)) + kv('Guthaben der Personen', '<span class="pos">' + R.fmt(k.guthabenCents) + '</span>') +
+      kv('Offene Schulden', '<span class="neg">' + R.fmt(-k.schuldenCents) + '</span>') + kv('Pfand offen', cans(k.pfandOpenCans) + ' = ' + R.fmt(k.pfandOpenCents)) +
+      kv('Verlust durch Schwund', cans(k.lossCans) + ' = ' + R.fmt(k.lossCents)) + kv('Lager', cans(k.stock) + ' = ' + R.fmt(k.stockValueCents)) + '</div>';
+    h += '<div class="card"><h3>Verbrauch pro Person</h3>' + st.persons.map(function (p) {
+      var S = R.personStats(st, p.id), b = st.balances[p.id] || 0;
+      return '<div class="kv"><span>' + esc(p.name) + '<br><span class="small">' + cans(S.cans) + ' gesamt · ' + S.cans30 + ' in 30 Tagen</span></span><b class="' + cls(b) + '">' + R.fmt(b) + '</b></div>';
+    }).join('') + '</div>';
+    return h;
+  }
+  function viewMore() {
+    setTop('Mehr');
+    var lb = settings.lastBackup ? new Date(settings.lastBackup).toLocaleString('de-AT') : 'noch nie';
+    var h = '<div class="card"><h3>Minus-Limit</h3><label class="f">Maximal erlaubtes Minus pro Person in € (leer = kein Limit)</label><input type="text" inputmode="decimal" id="limit" value="' +
+      (settings.minLimitCents != null ? (settings.minLimitCents / 100).toFixed(2).replace('.', ',') : '') + '" placeholder="kein Limit"><button class="big-btn sec" style="min-height:56px" data-act="savelimit">Speichern</button></div>';
+    h += '<div class="card"><h3>Backup</h3><div class="small">Letztes Backup: ' + lb + '. Die Daten liegen nur auf diesem Handy – regelmäßig sichern!</div>' +
+      '<button class="big-btn yel" style="min-height:60px" data-act="export">Backup herunterladen</button>' +
+      (navigator.canShare ? '<button class="big-btn sec" style="min-height:56px" data-act="share">Backup teilen…</button>' : '') +
+      '<button class="big-btn sec" style="min-height:56px" data-act="import">Backup einspielen</button><input type="file" id="file" accept="application/json,.json" hidden></div>';
+    h += '<div class="card"><h3>Info</h3><div class="small">Pfand fix 0,25 € · Verkauf zum Einkaufspreis (FIFO) + Pfand · Buchungen werden nie gelöscht, nur storniert. ' + log.length + ' Einträge gespeichert.</div></div>';
+    return h;
+  }
+
+  // ---------- Sheets ----------
+  var sheetCtx = null;
+  function stepper(val, id) { return '<div class="stepper"><button data-act="step" data-d="-1">−</button><input id="' + (id || 'sq') + '" type="number" inputmode="numeric" min="1" value="' + val + '"><button data-act="step" data-d="1">+</button></div>'; }
+  function openSheet(k, pid) {
+    sheetCtx = { k: k, pid: pid }; var h = '', p = pid ? R.personById(st, pid) : null;
+    if (k === 'pfand' || k === 'fremdpfand') {
+      h = '<h2>' + (k === 'pfand' ? 'Pfand zurück' : 'Fremdpfand') + ' · ' + esc(p.name) + '</h2><div class="small">' + (k === 'pfand' ? 'Anzahl zurückgebrachter Dosen/Flaschen' : 'Extra Flaschen, die nicht von hier stammen') + ' · je 0,25 €</div>' + stepper(1) +
+        '<div class="mut" style="text-align:center" id="sum">+0,25 €</div><button class="big-btn" data-act="confirm">Gutschreiben</button>';
+    } else if (k === 'topup') {
+      h = '<h2>Aufladen · ' + esc(p.name) + '</h2><div class="quick">' + [5, 10, 20, 50].map(function (v) { return '<button data-act="quickamt" data-v="' + v + '">' + v + ' €</button>'; }).join('') + '</div>' +
+        '<label class="f">Betrag in €</label><input type="text" inputmode="decimal" id="amt" placeholder="0,00"><label class="f">Wie bezahlt?</label>' +
+        '<div class="seg"><label><input type="radio" name="m" value="Bar" checked><span>Bar</span></label><label><input type="radio" name="m" value="Überweisung"><span>Überweisung</span></label></div>' +
+        '<button class="big-btn yel" data-act="confirm">Aufladen</button>';
+    } else if (k === 'schwund') {
+      h = '<h2>Schwund</h2><div class="small">Dosen aus dem Lager nehmen, niemand wird belastet (älteste zuerst).</div>' + stepper(1) + '<label class="f">Notiz (optional)</label><input type="text" id="note" placeholder="z. B. kaputt"><button class="big-btn" data-act="confirm">Ausbuchen</button>';
+    } else if (k === 'purchase') {
+      h = '<h2>Einkauf erfassen</h2><label class="f">Anzahl Dosen</label><input type="number" inputmode="numeric" id="pn" min="1" placeholder="z. B. 24"><label class="f">Gesamtbetrag auf dem Beleg in €</label><input type="text" inputmode="decimal" id="pt" placeholder="0,00">' +
+        '<label class="chk"><input type="checkbox" id="pp" checked><span>Beleg enthält Pfand (0,25 € je Dose wird abgezogen)</span></label><label class="f">Datum</label><input type="date" id="pd" value="' + today() + '">' +
+        '<div class="card" id="pprev">Anzahl und Betrag eingeben</div><button class="big-btn" data-act="confirm">Einkauf speichern</button>';
+    } else if (k === 'newperson') {
+      h = '<h2>Neue Person</h2><input type="text" id="nm" placeholder="Name" autocomplete="off"><button class="big-btn" data-act="confirm">Anlegen</button>';
+    } else if (k === 'rename') {
+      h = '<h2>Name ändern</h2><input type="text" id="nm" value="' + esc(p.name) + '"><button class="big-btn" data-act="confirm">Speichern</button>';
+    }
+    h += '<button class="big-btn sec" style="min-height:52px;font-size:16px" data-act="closesheet">Abbrechen</button>';
+    var sh = $('#sheet'); sh.innerHTML = '<div class="in">' + h + '</div>'; sh.hidden = false;
+    var f = sh.querySelector('#nm,#amt,#pn'); if (f) setTimeout(function () { f.focus(); }, 50);
+    updateSheet();
+  }
+  function closeSheet() { $('#sheet').hidden = true; $('#sheet').innerHTML = ''; sheetCtx = null; }
+  function updateSheet() {
+    if (!sheetCtx) return;
+    if (sheetCtx.k === 'pfand' || sheetCtx.k === 'fremdpfand') { var n = parseInt($('#sq').value, 10) || 0; $('#sum').textContent = '+' + R.fmt(n * R.PFAND); }
+    if (sheetCtx.k === 'purchase') {
+      var n2 = parseInt($('#pn').value, 10), t = R.parseMoney($('#pt').value), pf = $('#pp').checked, el = $('#pprev');
+      if (!(n2 > 0) || t == null) { el.textContent = 'Anzahl und Betrag eingeben'; return; }
+      var net = R.netTotal(n2, t, pf); if (net < 0) { el.innerHTML = '<span class="neg">Betrag kleiner als Pfand (' + R.fmt(n2 * R.PFAND) + ')</span>'; return; }
+      var tr = R.batchTiers(n2, net), pr = tr.map(function (x) { return R.fmt(x.cents); }).join(' / ');
+      el.innerHTML = 'Netto <b>' + R.fmt(net) + '</b> → je Dose <b>' + pr + '</b><br><span class="small">' + tr.map(function (x) { return x.orig + '× ' + R.fmt(x.cents); }).join(' + ') + ' = ' + R.fmt(net) + '<br>Verkauf je Dose: ' + tr.map(function (x) { return R.fmt(x.cents + R.PFAND); }).join(' / ') + '</span>';
+    }
+  }
+  function confirmSheet() {
+    var c = sheetCtx, e, p;
+    if (!c) return;
+    if (c.k === 'pfand' || c.k === 'fremdpfand') e = { type: c.k, personId: c.pid, n: parseInt($('#sq').value, 10) };
+    else if (c.k === 'topup') {
+      var a = R.parseMoney($('#amt').value); if (!a) return toast('Bitte gültigen Betrag eingeben', { err: true });
+      e = { type: 'topup', personId: c.pid, amountCents: a, method: document.querySelector('input[name=m]:checked').value };
+    } else if (c.k === 'schwund') e = { type: 'schwund', n: parseInt($('#sq').value, 10), note: $('#note').value.trim() };
+    else if (c.k === 'purchase') {
+      var t = R.parseMoney($('#pt').value), n = parseInt($('#pn').value, 10);
+      if (!(n > 0) || t == null) return toast('Anzahl und Betrag eingeben', { err: true });
+      e = { type: 'purchase', n: n, totalCents: t, includesPfand: $('#pp').checked, date: $('#pd').value || today() };
+    } else if (c.k === 'newperson') {
+      var nm = $('#nm').value.trim(); if (!nm) return toast('Name eingeben', { err: true });
+      if (st.persons.some(function (x) { return x.name.toLowerCase() === nm.toLowerCase(); })) return toast('Name gibt es schon', { err: true });
+      e = { type: 'person', name: nm };
+    } else if (c.k === 'rename') e = { type: 'person_rename', personId: c.pid, name: $('#nm').value.trim() };
+    book(e).then(function (en) {
+      if (!en) return; closeSheet();
+      if (en.personId && (en.type === 'pfand' || en.type === 'fremdpfand' || en.type === 'topup')) {
+        toast(describe(en).t + ' · ' + balMsg(en.personId), { undo: en.id }); go('home');
+      } else if (en.type === 'purchase') toast('Einkauf gespeichert', { undo: en.id });
+      else if (en.type === 'schwund') toast('Schwund gebucht', { undo: en.id });
+      else if (en.type === 'person') toast(en.name + ' angelegt');
+      render();
+    });
+  }
+
+  // ---------- Render ----------
+  function render() {
+    var r = route(), h;
+    if (r.name === 'person') h = viewPerson(parseInt(r.arg, 10));
+    else if (r.name === 'history') h = viewHistory();
+    else if (r.name === 'stock') h = viewStock();
+    else if (r.name === 'kasse') h = viewKasse();
+    else if (r.name === 'more') h = viewMore();
+    else h = viewHome();
+    $('#app').innerHTML = h;
+    var cur = r.name === 'person' ? 'home' : r.name;
+    $('#nav').innerHTML = [['home', '🏠', 'Start'], ['history', '📜', 'Verlauf'], ['stock', '📦', 'Lager'], ['kasse', '💶', 'Kasse'], ['more', '⚙', 'Mehr']].map(function (x) {
+      return '<a href="#/' + x[0] + '"' + (cur === x[0] ? ' class="on"' : '') + '><b>' + x[1] + '</b>' + x[2] + '</a>';
+    }).join('');
+  }
+  function updateBuy() {
+    var pid = parseInt(route().arg, 10), q = parseInt($('#qty').value, 10);
+    if (!(q > 0)) q = 1; ui.qty = q; var bi = buyInfo(pid, q), b = $('#buy');
+    b.textContent = bi.label; b.disabled = bi.dis; $('#buywarn').textContent = bi.warn;
+  }
+  function download(name, text, type) {
+    var a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type: type })); a.download = name;
+    document.body.appendChild(a); a.click(); setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+  }
+  function backupJson() { return JSON.stringify({ app: 'redbull-watcher', version: 1, exportedAt: new Date().toISOString(), settings: { minLimitCents: settings.minLimitCents }, log: log }, null, 1); }
+  function markBackup() { settings.lastBackup = Date.now(); store.saveSettings(); }
+  function fname() { return 'redbull-watcher-backup-' + today() + '.json'; }
+
+  function doImport(text) {
+    var d; try { d = JSON.parse(text); } catch (e) { return toast('Datei ist kein gültiges JSON', { err: true }); }
+    if (!d || d.app !== 'redbull-watcher' || !Array.isArray(d.log)) return toast('Das ist kein Redbull-Watcher-Backup', { err: true });
+    var ns; try { ns = R.replay(d.log); } catch (e) { return toast('Backup fehlerhaft: ' + e.message, { err: true }); }
+    if (!confirm('Backup einspielen? Alle aktuellen Daten (' + log.length + ' Einträge) werden ersetzt durch ' + d.log.length + ' Einträge.')) return;
+    store.replaceAll(d.log).then(function () {
+      log = d.log; st = ns; settings.minLimitCents = d.settings && d.settings.minLimitCents != null ? d.settings.minLimitCents : null; return store.saveSettings();
+    }).then(function () { toast('Backup eingespielt'); go('home'); render(); });
+  }
+
+  // ---------- Events ----------
+  document.addEventListener('click', function (ev) {
+    var el = ev.target.closest('[data-act]'); if (!el) return;
+    var act = el.dataset.act, id = parseInt(el.dataset.id, 10);
+    switch (act) {
+      case 'person': ui.qty = 1; go('person/' + id); break;
+      case 'back': go('home'); break;
+      case 'newperson': openSheet('newperson'); break;
+      case 'sheet': openSheet(el.dataset.k, id || undefined); break;
+      case 'closesheet': closeSheet(); break;
+      case 'confirm': confirmSheet(); break;
+      case 'step': var inp = el.parentNode.querySelector('input'), v = (parseInt(inp.value, 10) || 0) + parseInt(el.dataset.d, 10);
+        inp.value = Math.max(1, v); inp.dispatchEvent(new Event('input', { bubbles: true })); break;
+      case 'quickamt': $('#amt').value = el.dataset.v; break;
+      case 'buy':
+        var q = parseInt($('#qty').value, 10) || 1;
+        book({ type: 'sale', personId: id, n: q }).then(function (en) {
+          if (!en) return render();
+          var inf = st.info[en.id]; ui.qty = 1;
+          toast(pname(id) + ': ' + cans(q) + ' · ' + R.fmt(inf.amountCents) + ' · ' + balMsg(id), { undo: en.id }); go('home'); render();
+        }); break;
+      case 'undo': $('#toast').hidden = true; clearTimeout(toastTimer);
+        book({ type: 'storno', targetId: id }).then(function (en) { if (en) toast('Rückgängig gemacht'); render(); }); break;
+      case 'storno':
+        if (confirm('Buchung #' + id + ' wirklich stornieren?\n' + describe(log.filter(function (x) { return x.id === id; })[0]).t))
+          book({ type: 'storno', targetId: id }).then(function (en) { if (en) toast('Storniert'); render(); });
+        break;
+      case 'more': ui.histMax += 100; render(); break;
+      case 'savelimit':
+        var raw = $('#limit').value.trim(), lim = raw === '' ? null : R.parseMoney(raw);
+        if (raw !== '' && lim == null) return toast('Ungültiger Betrag', { err: true });
+        settings.minLimitCents = lim; store.saveSettings().then(function () { toast(lim == null ? 'Kein Minus-Limit' : 'Limit −' + R.fmt(lim).replace('−', '')); }); break;
+      case 'export': download(fname(), backupJson(), 'application/json'); markBackup(); toast('Backup heruntergeladen'); setTimeout(render, 50); break;
+      case 'share':
+        var file = new File([backupJson()], fname(), { type: 'application/json' });
+        if (navigator.canShare({ files: [file] })) navigator.share({ files: [file], title: 'Redbull Watcher Backup' }).then(function () { markBackup(); render(); }).catch(function () { });
+        else toast('Teilen nicht möglich – bitte herunterladen', { err: true }); break;
+      case 'import': $('#file').click(); break;
+    }
+  });
+  document.addEventListener('input', function (ev) {
+    if (ev.target.id === 'qty') updateBuy();
+    else if (sheetCtx) updateSheet();
+  });
+  document.addEventListener('change', function (ev) {
+    if (ev.target.id === 'file' && ev.target.files[0]) { var f = ev.target.files[0], rd = new FileReader(); rd.onload = function () { doImport(rd.result); }; rd.readAsText(f); }
+    else if (ev.target.dataset.change === 'filter') { ui.filter = ev.target.value; ui.histMax = 100; render(); }
+    else if (sheetCtx) updateSheet();
+  });
+  $('#sheet').addEventListener('click', function (ev) { if (ev.target.id === 'sheet') closeSheet(); });
+  window.addEventListener('hashchange', function () { closeSheet(); render(); window.scrollTo(0, 0); });
+
+  // ---------- Start ----------
+  store.init().then(store.load).then(function (d) {
+    log = d.log; Object.keys(d.settings).forEach(function (k) { settings[k] = d.settings[k]; });
+    if (!log.length) { var me = { id: 1, ts: Date.now(), type: 'person', name: 'Ich' }; return store.addEntry(me).then(function () { log.push(me); }); }
+  }).then(function () {
+    try { st = R.replay(log); } catch (e) { document.body.insertAdjacentHTML('afterbegin', '<p style="padding:20px;color:#ff5c6c">Datenfehler im Log: ' + esc(e.message) + '. Bitte Backup einspielen.</p>'); st = R.createState(); }
+    render();
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
+  });
+  if ('serviceWorker' in navigator) window.addEventListener('load', function () { navigator.serviceWorker.register('sw.js').catch(function () { }); });
+})();
