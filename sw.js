@@ -1,5 +1,5 @@
 /* Service Worker: cache-first, alles wird beim Installieren vorab geladen. Bei Änderungen CACHE hochzählen. */
-const CACHE = 'rbw-v2';
+const CACHE = 'rbw-v3';
 const ASSETS = ['./', 'index.html', 'style.css', 'core.js', 'app.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-maskable-512.png', 'icons/apple-touch-icon.png'];
 self.addEventListener('install', e => {

@@ -24,6 +24,7 @@
       persons: [], order: null, batches: [], balances: {}, info: {}, log: [],
       totals: { purchaseCents: 0, purchaseCans: 0, soldCans: 0, pfandCans: 0, fremdCans: 0, pfandFlaschen: 0,
         pfandLagerDosen: 0, pfandLagerFlaschen: 0, pfandAbgegebenDosen: 0, pfandAbgegebenFlaschen: 0, pfandReceivedCents: 0,
+        barCashCents: 0, barListCents: 0,
         topupCents: 0, lossCents: 0, lossCans: 0 }
     };
   }
@@ -160,6 +161,24 @@
           throw new Error('Minus-Limit überschritten');
         inf.alloc = take(st, e.n, true); inf.amountCents = -q.totalCents; inf.netCents = q.netCents;
         bal(st, e.personId, -q.totalCents); T.soldCans += e.n; break;
+      case 'barverkauf': {
+        needN(e);
+        if (!Number.isInteger(e.cashCents) || e.cashCents < 0) throw new Error('Betrag ungültig');
+        var bq = quote(st, e.n);
+        inf.alloc = take(st, e.n, true);
+        inf.netCents = bq.netCents; inf.pfandCents = bq.pfandCents; inf.listCents = bq.totalCents;
+        inf.amountCents = e.cashCents; inf.gainCents = e.cashCents - bq.totalCents;
+        T.soldCans += e.n; T.barCashCents += e.cashCents; T.barListCents += bq.totalCents;
+        break;
+      }
+      case 'pfand_anon': {
+        var anon = readPfandPair(e);
+        inf.dosen = anon.dosen; inf.flaschen = anon.flaschen;
+        inf.amountCents = (anon.dosen + anon.flaschen) * PFAND;
+        T.pfandCans += anon.dosen; T.pfandFlaschen += anon.flaschen;
+        T.pfandLagerDosen += anon.dosen; T.pfandLagerFlaschen += anon.flaschen;
+        break;
+      }
       case 'pfand': case 'fremdpfand': {
         needPerson(st, e);
         var parts = readPfandPair(e);
@@ -193,7 +212,7 @@
         var tgt = st.log.filter(function (x) { return x.id === e.targetId; })[0], ti = tgt && st.info[tgt.id];
         if (!tgt) throw new Error('Buchung nicht gefunden');
         if (ti.voided) throw new Error('Bereits storniert');
-        if (['purchase', 'sale', 'pfand', 'fremdpfand', 'pfand_abgegeben', 'topup', 'schwund', 'person_order'].indexOf(tgt.type) < 0) throw new Error('Nicht stornierbar');
+        if (['purchase', 'sale', 'barverkauf', 'pfand', 'fremdpfand', 'pfand_anon', 'pfand_abgegeben', 'topup', 'schwund', 'person_order'].indexOf(tgt.type) < 0) throw new Error('Nicht stornierbar');
         if (tgt.type === 'purchase') {
           var b = batchById(st, tgt.id);
           if (b.rem !== b.n) throw new Error('Einkauf ist schon teilweise verkauft/ausgebucht – erst diese Buchungen stornieren');
@@ -201,6 +220,9 @@
           T.purchaseCents -= tgt.totalCents; T.purchaseCans -= tgt.n;
         } else if (tgt.type === 'sale') {
           giveBack(st, ti.alloc); bal(st, tgt.personId, -ti.amountCents); T.soldCans -= tgt.n;
+        } else if (tgt.type === 'barverkauf') {
+          giveBack(st, ti.alloc); T.soldCans -= tgt.n;
+          T.barCashCents -= ti.amountCents; T.barListCents -= ti.listCents;
         } else if (tgt.type === 'schwund') {
           giveBack(st, ti.alloc); T.lossCents += ti.amountCents; T.lossCans -= tgt.n;
         } else if (tgt.type === 'pfand' || tgt.type === 'fremdpfand') {
@@ -210,6 +232,11 @@
           T.pfandCans -= ti.dosen; T.pfandFlaschen -= ti.flaschen;
           T.pfandLagerDosen -= ti.dosen; T.pfandLagerFlaschen -= ti.flaschen;
           if (tgt.type === 'fremdpfand') T.fremdCans -= tgt.n;
+        } else if (tgt.type === 'pfand_anon') {
+          if (T.pfandLagerDosen < ti.dosen || T.pfandLagerFlaschen < ti.flaschen)
+            throw new Error('Pfand wurde schon abgegeben – erst die Abgabe stornieren');
+          T.pfandCans -= ti.dosen; T.pfandFlaschen -= ti.flaschen;
+          T.pfandLagerDosen -= ti.dosen; T.pfandLagerFlaschen -= ti.flaschen;
         } else if (tgt.type === 'pfand_abgegeben') {
           T.pfandLagerDosen += ti.dosen; T.pfandLagerFlaschen += ti.flaschen;
           T.pfandAbgegebenDosen -= ti.dosen; T.pfandAbgegebenFlaschen -= ti.flaschen;
@@ -273,6 +300,8 @@
       pfandOpenCans: st.totals.soldCans - st.totals.pfandCans, pfandOpenCents: (st.totals.soldCans - st.totals.pfandCans) * PFAND,
       pfandLagerDosen: L.dosen, pfandLagerFlaschen: L.flaschen, pfandLagerCents: L.totalCents,
       pfandReceivedCents: L.receivedCents, pfandAbgegebenDosen: L.abgegebenDosen, pfandAbgegebenFlaschen: L.abgegebenFlaschen,
+      barCashCents: st.totals.barCashCents, barListCents: st.totals.barListCents,
+      barGainCents: st.totals.barCashCents - st.totals.barListCents,
       lossCents: st.totals.lossCents, lossCans: st.totals.lossCans, stock: stock(st), stockValueCents: stockValue };
   }
   function pfandLager(st) {

@@ -29,6 +29,7 @@ a.chip:active{background:var(--card2)}
 .hero .big{font-size:40px;font-weight:800}
 .hero .sm{color:var(--mut)}
 .row{display:flex;gap:10px}
+.row.homeacts .big-btn{min-height:84px;font-size:18px;margin:2px 0 12px}
 .row>*{flex:1}
 .big-btn{width:100%;min-height:76px;border-radius:var(--r);border:0;font-size:22px;font-weight:800;background:var(--red);color:#fff;margin:6px 0}
 .big-btn:active{filter:brightness(1.25)}
@@ -79,5 +80,7 @@ label.f{display:block;margin:10px 0 4px;color:var(--mut);font-size:14px}
 .orow .drag{touch-action:none;cursor:grab;font-size:22px}
 .orow.dragging{outline:2px solid var(--yel);background:var(--card2)}
 #pfind{margin:0 0 12px}
+.pfandrow h3{color:var(--txt);text-transform:none;letter-spacing:0;font-size:20px;font-weight:800}
+.dock{position:sticky;bottom:calc(70px + env(safe-area-inset-bottom));z-index:4;background:linear-gradient(transparent,#0f1226 16px);padding-top:16px}
 .small{font-size:13px;color:var(--mut)}
 .empty{text-align:center;color:var(--mut);padding:30px 10px}

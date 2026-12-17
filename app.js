@@ -3,7 +3,7 @@
   'use strict';
   var R = window.RBW, $ = function (s) { return document.querySelector(s); };
   var log = [], settings = { minLimitCents: null, lastBackup: null }, st = R.createState();
-  var ui = { qty: 1, filter: 'all', histMax: 100, query: '', orderEdit: false, busy: false }, toastTimer = null;
+  var ui = { qty: 1, filter: 'all', histMax: 100, query: '', orderEdit: false, busy: false, barEdited: false, sammel: {}, sammelQuery: '' }, toastTimer = null;
 
   // ---------- Speicher ----------
   var store = (function () {
@@ -32,6 +32,10 @@
       addEntry: function (e) {
         if (db) return tx('log', function (s) { s.put(e); });
         localStorage.setItem('rbw_log', JSON.stringify(log.concat([e]))); return Promise.resolve();
+      },
+      addEntries: function (list) {
+        if (db) return tx('log', function (s) { list.forEach(function (e) { s.put(e); }); });
+        localStorage.setItem('rbw_log', JSON.stringify(log.concat(list))); return Promise.resolve();
       },
       saveSettings: function () {
         if (db) return tx('meta', function (s) { Object.keys(settings).forEach(function (k) { s.put({ k: k, v: settings[k] }); }); });
@@ -76,7 +80,8 @@
   function toast(msg, opt) {
     opt = opt || {}; var t = $('#toast'); clearTimeout(toastTimer);
     t.className = opt.err ? 'err' : '';
-    t.innerHTML = '<span>' + esc(msg) + '</span>' + (opt.undo ? '<button data-act="undo" data-id="' + opt.undo + '">Rückgängig</button>' : '');
+    var undoBtn = (opt.undo || opt.undoBatch) ? '<button data-act="undo"' + (opt.undo ? ' data-id="' + opt.undo + '"' : '') + (opt.undoBatch ? ' data-batch="' + opt.undoBatch + '"' : '') + '>Rückgängig</button>' : '';
+    t.innerHTML = '<span>' + esc(msg) + '</span>' + undoBtn;
     t.hidden = false; toastTimer = setTimeout(function () { t.hidden = true; }, opt.err ? 4500 : 4000);
   }
 
@@ -88,6 +93,20 @@
     return store.addEntry(entry).then(function () { log.push(entry); st = ns; return entry; },
       function () { toast('Speichern fehlgeschlagen!', { err: true }); return null; });
   }
+  function bookMany(entries) {
+    var opts = { minLimitCents: settings.minLimitCents }, ns;
+    try {
+      ns = R.replay(log, opts);
+      entries.forEach(function (e) {
+        e.id = ns.log.length ? ns.log[ns.log.length - 1].id + 1 : 1;
+        e.ts = Date.now();
+        R.applyEntry(ns, e, opts);
+      });
+    } catch (err) { toast(err.message, { err: true }); return Promise.resolve(null); }
+    return store.addEntries(entries).then(function () { entries.forEach(function (e) { log.push(e); }); st = ns; return entries; },
+      function () { toast('Speichern fehlgeschlagen!', { err: true }); return null; });
+  }
+  function centsInput(c) { return Math.floor(Math.abs(c) / 100) + ',' + ('0' + (Math.abs(c) % 100)).slice(-2); }
   // ---------- Beschreibung von Buchungen ----------
   function allocText(alloc) { return alloc.map(function (a) { return a.n + '× ' + R.fmt(a.cents); }).join(' + '); }
   function describe(e) {
@@ -97,7 +116,7 @@
     else if (t === 'sale') { o.t = who + ' · ' + cans(e.n); o.s = allocText(inf.alloc) + ' + ' + R.fmt(e.n * R.PFAND) + ' Pfand'; o.a = R.fmt(inf.amountCents); o.c = 'neg'; }
     else if (t === 'pfand' || t === 'fremdpfand') {
       o.t = who + ' · ' + (t === 'fremdpfand' ? 'Fremdpfand' : 'Pfand zurück') + ' · ' + pfandBits(inf.dosen, inf.flaschen);
-      o.s = t === 'fremdpfand' ? 'zählt als Flaschen im Pfand-Lager' : '';
+      o.s = (e.batchId ? 'Sammelbuchung' : '') + (t === 'fremdpfand' ? (e.batchId ? ' · ' : '') + 'zählt als Flaschen im Pfand-Lager' : '');
       o.a = '+' + R.fmt(inf.amountCents); o.c = 'pos';
     }
     else if (t === 'pfand_abgegeben') {
@@ -105,10 +124,26 @@
       o.s = 'an den Laden, keiner Person zugeordnet';
       o.a = '+' + R.fmt(inf.amountCents); o.c = 'pos';
     }
+    else if (t === 'pfand_anon') {
+      o.t = 'Pfand zurück · Ohne Konto · ' + pfandBits(inf.dosen, inf.flaschen);
+      o.s = (e.batchId ? 'Sammelbuchung · ' : '') + 'niemandem gutgeschrieben, nur Pfand-Lager';
+      o.a = '+' + R.fmt(inf.amountCents); o.c = 'pos';
+    }
+    else if (t === 'barverkauf') {
+      var gain = inf.gainCents || 0;
+      o.t = 'Barverkauf · ' + cans(e.n);
+      o.s = (e.note ? e.note + ' · ' : '') + 'Soll ' + R.fmt(inf.listCents) + (gain ? ' · ' + (gain > 0 ? 'Gewinn ' : 'Verlust ') + R.fmt(Math.abs(gain)) : '');
+      o.a = '+' + R.fmt(inf.amountCents); o.c = 'pos';
+    }
     else if (t === 'topup') { o.t = who + ' · Aufgeladen (' + (e.method || '?') + ')'; o.a = '+' + R.fmt(e.amountCents); o.c = 'pos'; }
     else if (t === 'schwund') { o.t = 'Schwund · ' + cans(e.n); o.s = (e.note ? e.note + ' · ' : '') + 'Verlust ' + R.fmt(-inf.amountCents) + ' (' + allocText(inf.alloc) + ')'; o.a = R.fmt(inf.amountCents); o.c = 'neg'; }
     else if (t === 'person_order') { o.t = 'Reihenfolge'; }
-    else if (t === 'storno') { var tg = log.filter(function (x) { return x.id === e.targetId; })[0]; o.t = 'Storno von #' + e.targetId; o.s = tg ? describe(tg).t : ''; o.a = tg && tg.personId ? (inf.amountCents > 0 ? '+' : '') + R.fmt(inf.amountCents) : ''; o.c = cls(inf.amountCents); }
+    else if (t === 'storno') {
+      var tg = log.filter(function (x) { return x.id === e.targetId; })[0];
+      o.t = 'Storno von #' + e.targetId; o.s = tg ? describe(tg).t : '';
+      o.a = tg && inf.amountCents ? (inf.amountCents > 0 ? '+' : '') + R.fmt(inf.amountCents) : '';
+      o.c = cls(inf.amountCents);
+    }
     return o;
   }
   function entryHtml(e, canStorno) {
@@ -152,6 +187,7 @@
     setTop('Red<span>bull</span> Watcher');
     var list = people(), q = (ui.query || '').trim().toLowerCase();
     var h = stockChip() + pfandChip();
+    h += '<div class="row homeacts"><button type="button" class="big-btn" data-act="sheet" data-k="bar">Barverkauf</button><button type="button" class="big-btn sec" data-act="go" data-h="sammel">Pfand zurück</button></div>';
     if (list.length > 8) h += '<input type="search" id="pfind" placeholder="Name suchen" autocomplete="off" enterkeyhint="search" value="' + esc(ui.query || '') + '">';
     h += '<div class="grid">';
     list.forEach(function (p) {
@@ -237,6 +273,8 @@
     var h = '<div class="card"><h3>Übersicht</h3>' + kv('Ausgaben Einkäufe (Beleg)', R.fmt(k.purchaseCents)) + kv('Guthaben der Personen', '<span class="pos">' + R.fmt(k.guthabenCents) + '</span>') +
       kv('Offene Schulden<br><span class="small">andere Personen, ohne ' + esc(owner ? owner.name : 'Ich') + '</span>', '<span class="neg">' + R.fmt(-k.schuldenCents) + '</span>') +
       kv('Eigenverbrauch<br><span class="small">' + esc(owner ? owner.name : '') + ' · Dosenpreis + Pfand − Pfand zurück</span>', R.fmt(k.eigenverbrauchCents)) +
+      kv('Barverkauf<br><span class="small">Bargeld, ohne Personenkonto</span>', R.fmt(k.barCashCents)) +
+      kv('Gewinn/Verlust Barverkauf<br><span class="small">Bargeld minus Einkaufspreis und Pfand</span>', '<span class="' + cls(k.barGainCents) + '">' + R.fmt(k.barGainCents) + '</span>') +
       kv('Pfand offen<br><span class="small">verkaufte Dosen minus zurückgebrachte Dosen</span>', cans(k.pfandOpenCans) + ' = ' + R.fmt(k.pfandOpenCents)) +
       kv('Pfand-Lager', cans(k.pfandLagerDosen) + ' + ' + bottles(k.pfandLagerFlaschen) + ' = ' + R.fmt(k.pfandLagerCents)) +
       kv('Pfand vom Laden erhalten', R.fmt(k.pfandReceivedCents) + '<br><span class="small">' + pfandBits(k.pfandAbgegebenDosen, k.pfandAbgegebenFlaschen) + ' abgegeben</span>') +
@@ -246,6 +284,30 @@
       var figure = own ? R.fmt(S.ausgegebenCents) : '<span class="' + cls(b) + '">' + R.fmt(b) + '</span>';
       return '<div class="kv"><span>' + esc(p.name) + '<br><span class="small">' + cans(S.cans) + ' gesamt · ' + S.cans30 + ' in 30 Tagen' + (own ? ' · Eigenverbrauch' : '') + '</span></span><b>' + figure + '</b></div>';
     }).join('') + '</div>';
+    return h;
+  }
+  function sammelCount(id) { return ui.sammel[id] || { d: 0, f: 0 }; }
+  function pfandRow(id, name) {
+    var c = sammelCount(id);
+    return '<div class="card pfandrow"><h3>' + esc(name) + '</h3><label class="f">Dosen</label>' + stepper(c.d, 'd-' + id, 0) + '<label class="f">Flaschen</label>' + stepper(c.f, 'f-' + id, 0) + '</div>';
+  }
+  function updateSammelSum() {
+    var d = 0, f = 0;
+    Object.keys(ui.sammel).forEach(function (k) { d += ui.sammel[k].d || 0; f += ui.sammel[k].f || 0; });
+    var el = $('#sammelsum'); if (el) el.textContent = cans(d) + ' · ' + bottles(f) + ' · ' + R.fmt((d + f) * R.PFAND);
+    var btn = $('#sammelgo'); if (btn) btn.disabled = d + f <= 0;
+  }
+  function viewSammel() {
+    setTop('Pfand zurück', true);
+    var list = people(), q = (ui.sammelQuery || '').trim().toLowerCase();
+    var h = '<div class="small">Mehrere Leute auf einmal. Leere Zeilen bleiben ungebucht. Ohne Konto füllt nur das Pfand-Lager.</div>';
+    if (list.length > 8) h += '<input type="search" id="sfind" placeholder="Name suchen" autocomplete="off" enterkeyhint="search" value="' + esc(ui.sammelQuery || '') + '">';
+    list.forEach(function (p) {
+      if (q && p.name.toLowerCase().indexOf(q) < 0) return;
+      h += pfandRow(p.id, p.name);
+    });
+    h += pfandRow('anon', 'Ohne Konto / Unbekannt');
+    h += '<div class="dock"><div class="mut" id="sammelsum"></div><button type="button" class="big-btn" id="sammelgo" data-act="sammelbook">Buchen</button></div>';
     return h;
   }
   function viewPersonen() {
@@ -288,7 +350,20 @@
   }
   function openSheet(k, pid) {
     sheetCtx = { k: k, pid: pid }; var h = '', p = pid ? R.personById(st, pid) : null;
-    if (k === 'pfand') {
+    if (k === 'bar') {
+      ui.barEdited = false;
+      var stockN = R.stock(st);
+      h = '<h2>Barverkauf</h2>';
+      if (!stockN) h += '<div class="warn-t">Lager leer</div><button type="button" class="big-btn" disabled>Buchen</button>';
+      else {
+        var sug0 = R.quote(st, 1).totalCents;
+        h += '<div class="small">Ohne Konto. Lager: ' + cans(stockN) + '. Vorschlag ist der Einkaufspreis plus 0,25 € Pfand je Dose. Der Betrag lässt sich frei ändern.</div>' +
+          '<label class="f">Dosen</label>' + stepper(1, 'barn', 1, stockN) +
+          '<label class="f">Erhaltenes Bargeld in €</label><input type="text" inputmode="decimal" id="cash" value="' + centsInput(sug0) + '">' +
+          '<label class="f">Name oder Notiz (optional)</label><input type="text" id="barnote" placeholder="z. B. Gast" autocomplete="off">' +
+          '<div class="mut" id="barsum" style="text-align:center"></div><button type="button" class="big-btn" data-act="confirm">Buchen</button>';
+      }
+    } else if (k === 'pfand') {
       h = '<h2>Pfand zurück · ' + esc(p.name) + '</h2><div class="small">Dosen und Flaschen, je 0,25 €. Beides darf 0 sein, aber nicht beides zugleich. Ob das Pfand von hier stammt, ist egal.</div>' +
         '<label class="f">Dosen</label>' + stepper(0, 'dosen', 0) + '<label class="f">Flaschen</label>' + stepper(0, 'flaschen', 0) +
         '<div class="mut" style="text-align:center" id="sum">+0,00 €</div><button class="big-btn" data-act="confirm">Gutschreiben</button>';
@@ -321,6 +396,20 @@
   function closeSheet() { $('#sheet').hidden = true; $('#sheet').innerHTML = ''; sheetCtx = null; }
   function updateSheet() {
     if (!sheetCtx) return;
+    if (sheetCtx.k === 'bar' && $('#barn')) {
+      var bn = parseInt($('#barn').value, 10) || 1, sug = null;
+      try { sug = R.quote(st, bn).totalCents; } catch (err) { sug = null; }
+      if (!ui.barEdited && sug != null && $('#cash')) $('#cash').value = centsInput(sug);
+      var got = $('#cash') ? R.parseMoney($('#cash').value) : null, sum = $('#barsum');
+      if (sum) {
+        if (sug == null) sum.textContent = 'Nicht genug im Lager';
+        else if (got == null) sum.textContent = 'Vorschlag ' + R.fmt(sug);
+        else {
+          var diff = got - sug;
+          sum.textContent = 'Vorschlag ' + R.fmt(sug) + (diff === 0 ? '' : ' · ' + (diff > 0 ? 'Gewinn ' : 'Verlust ') + R.fmt(Math.abs(diff)));
+        }
+      }
+    }
     if (sheetCtx.k === 'pfand' || sheetCtx.k === 'pfandabgabe') {
       var d = parseInt($('#dosen').value, 10), f = parseInt($('#flaschen').value, 10);
       if (!Number.isInteger(d) || d < 0) d = 0; if (!Number.isInteger(f) || f < 0) f = 0;
@@ -340,7 +429,12 @@
   function confirmSheet() {
     var c = sheetCtx, e, p;
     if (!c) return;
-    if (c.k === 'pfand' || c.k === 'pfandabgabe') {
+    if (c.k === 'bar') {
+      var bn2 = parseInt($('#barn').value, 10), cash = R.parseMoney($('#cash').value), note = $('#barnote').value.trim();
+      if (!(bn2 > 0) || cash == null) return toast('Anzahl und Betrag eingeben', { err: true });
+      e = { type: 'barverkauf', n: bn2, cashCents: cash };
+      if (note) e.note = note;
+    } else if (c.k === 'pfand' || c.k === 'pfandabgabe') {
       var dosen = parseInt($('#dosen').value, 10), flaschen = parseInt($('#flaschen').value, 10);
       if (!Number.isInteger(dosen) || !Number.isInteger(flaschen)) return toast('Bitte ganze Zahlen eingeben', { err: true });
       e = c.k === 'pfand' ? { type: 'pfand', personId: c.pid, dosen: dosen, flaschen: flaschen } : { type: 'pfand_abgegeben', dosen: dosen, flaschen: flaschen };
@@ -362,6 +456,7 @@
       if (en.personId && (en.type === 'pfand' || en.type === 'fremdpfand' || en.type === 'topup')) {
         toast(describe(en).t, { undo: en.id }); go('home');
       } else if (en.type === 'pfand_abgegeben') toast('Pfand abgegeben · ' + R.fmt(st.info[en.id].amountCents) + ' vom Laden', { undo: en.id });
+      else if (en.type === 'barverkauf') toast('Barverkauf · ' + cans(en.n) + ' · ' + R.fmt(en.cashCents), { undo: en.id });
       else if (en.type === 'purchase') toast('Einkauf gespeichert', { undo: en.id });
       else if (en.type === 'schwund') toast('Schwund gebucht', { undo: en.id });
       else if (en.type === 'person') toast(en.name + ' angelegt');
@@ -376,11 +471,13 @@
     else if (r.name === 'history') h = viewHistory();
     else if (r.name === 'stock') h = viewStock();
     else if (r.name === 'kasse') h = viewKasse();
+    else if (r.name === 'sammel') h = viewSammel();
     else if (r.name === 'personen') h = viewPersonen();
     else if (r.name === 'more') h = viewMore();
     else h = viewHome();
     $('#app').innerHTML = h;
-    var cur = r.name === 'person' ? 'home' : (r.name === 'personen' ? 'more' : r.name);
+    if (r.name === 'sammel') updateSammelSum();
+    var cur = r.name === 'person' || r.name === 'sammel' ? 'home' : (r.name === 'personen' ? 'more' : r.name);
     $('#nav').innerHTML = [['home', '🏠', 'Start'], ['history', '📜', 'Verlauf'], ['stock', '📦', 'Lager'], ['kasse', '💶', 'Kasse'], ['more', '⚙', 'Mehr']].map(function (x) {
       return '<a href="#/' + x[0] + '"' + (cur === x[0] ? ' class="on"' : '') + '><b>' + x[1] + '</b>' + x[2] + '</a>';
     }).join('');
@@ -435,7 +532,30 @@
           toast(pname(id) + ': ' + cans(q), { undo: en.id }); go('home'); render();
         }); break;
       case 'undo': $('#toast').hidden = true; clearTimeout(toastTimer);
-        book({ type: 'storno', targetId: id }).then(function (en) { if (en) toast('Rückgängig gemacht'); render(); }); break;
+        if (el.dataset.batch) {
+          var bid = Number(el.dataset.batch);
+          var stos = log.filter(function (x) { return x.batchId === bid && x.type !== 'storno' && st.info[x.id] && !st.info[x.id].voided; }).reverse().map(function (x) { return { type: 'storno', targetId: x.id }; });
+          bookMany(stos).then(function (made) { if (made) toast('Rückgängig gemacht'); render(); });
+        } else book({ type: 'storno', targetId: id }).then(function (en) { if (en) toast('Rückgängig gemacht'); render(); });
+        break;
+      case 'sammelbook':
+        var batchId = Date.now(), rows = [];
+        people().forEach(function (p) {
+          var c = sammelCount(p.id);
+          if ((c.d || 0) + (c.f || 0) > 0) rows.push({ type: 'pfand', personId: p.id, dosen: c.d || 0, flaschen: c.f || 0, batchId: batchId });
+        });
+        var anonC = sammelCount('anon');
+        if ((anonC.d || 0) + (anonC.f || 0) > 0) rows.push({ type: 'pfand_anon', dosen: anonC.d || 0, flaschen: anonC.f || 0, batchId: batchId });
+        if (!rows.length) return toast('Nichts ausgewählt', { err: true });
+        bookMany(rows).then(function (made) {
+          if (!made) return;
+          var sd = 0, sf = 0;
+          made.forEach(function (en) { sd += en.dosen || 0; sf += en.flaschen || 0; });
+          ui.sammel = {}; ui.sammelQuery = '';
+          toast('Pfand zurück · ' + pfandBits(sd, sf), { undoBatch: batchId });
+          go('home'); render();
+        });
+        break;
       case 'storno':
         if (confirm('Buchung #' + id + ' wirklich stornieren?\n' + describe(log.filter(function (x) { return x.id === id; })[0]).t))
           book({ type: 'storno', targetId: id }).then(function (en) { if (en) toast('Storniert'); render(); });
@@ -461,7 +581,20 @@
     saveOrder(ids);
   }
   document.addEventListener('input', function (ev) {
-    if (ev.target.id === 'pfind') {
+    if (ev.target.id === 'cash') ui.barEdited = true;
+    var sm = /^([df])-(.+)$/.exec(ev.target.id || '');
+    if (sm && route().name === 'sammel') {
+      ui.sammel[sm[2]] = ui.sammel[sm[2]] || { d: 0, f: 0 };
+      ui.sammel[sm[2]][sm[1]] = Math.max(0, parseInt(ev.target.value, 10) || 0);
+      updateSammelSum();
+    }
+    if (ev.target.id === 'sfind') {
+      ui.sammelQuery = ev.target.value;
+      var sp = ev.target.selectionStart;
+      render();
+      var sf = $('#sfind');
+      if (sf) { sf.focus(); try { sf.setSelectionRange(sp, sp); } catch (e2) { } }
+    } else if (ev.target.id === 'pfind') {
       ui.query = ev.target.value;
       var pos = ev.target.selectionStart;
       render();
@@ -516,6 +649,7 @@
   document.addEventListener('pointercancel', endDrag);
   window.addEventListener('hashchange', function () {
     if (route().name !== 'personen') ui.orderEdit = false;
+    if (route().name !== 'sammel') { ui.sammel = {}; ui.sammelQuery = ''; }
     closeSheet(); render(); window.scrollTo(0, 0);
   });
 
